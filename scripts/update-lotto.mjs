@@ -60,6 +60,8 @@ function isNextPeriod(a,b){
   return (+a.slice(0,3)===+b.slice(0,3)&&+b===+a+1)||
     (+b.slice(0,3)===+a.slice(0,3)+1&&b.endsWith('000001'));
 }
+const hasSpecial=r=>Number.isInteger(r.special)&&r.special>=1&&r.special<=49&&!r.draw.includes(r.special);
+const sameMain=(a,b)=>a.period===b.period&&a.date===b.date&&a.draw.join(',')===b.draw.join(',');
 function key(r){return r.period?`p:${r.period}`:`d:${r.date}|${r.draw.join('-')}`}
 function merge(a,b){const m=new Map();for(const r of [...a,...b])m.set(key(r),r);return [...m.values()].sort((x,y)=>(x.date||'').localeCompare(y.date||'')||(x.period||'').localeCompare(y.period||''));}
 function pctDist(records,fn,keys){const c=Object.fromEntries(keys.map(k=>[String(k),0]));for(const r of records){const k=String(fn(r.draw));if(k in c)c[k]++;}const n=records.length;return Object.fromEntries(Object.entries(c).map(([k,v])=>[k,n?v/n*100:0]));}
@@ -79,12 +81,22 @@ if(records.length<500){
   }
 }else{
   let apiError;
+  const storedLatest=records.at(-1);
+  const incomplete=new Map();
   try{
     let fromApi=records;
-    for(const offset of [0,-1]){fromApi=merge(fromApi,await fetchMonth(monthKey(addMonths(current,offset))));await sleep(120)}
+    for(const offset of [0,-1]){
+      const rows=await fetchMonth(monthKey(addMonths(current,offset)));
+      for(const row of rows){
+        if(!hasSpecial(row)&&Number(row.period)>Number(storedLatest.period))
+          incomplete.set(row.period,row);
+      }
+      fromApi=merge(fromApi,rows.filter(hasSpecial));
+      await sleep(120);
+    }
     records=fromApi;
   }catch(e){apiError=e;console.warn(`Taiwan Lottery API: ${e.message}; trying CTBC`);}
-  if(apiError||records.at(-1)?.period===old.records.at(-1)?.period){
+  if(apiError||incomplete.size||records.at(-1)?.period===storedLatest.period){
     let latest;
     try{latest=await fetchOfficial();}
     catch(e){
@@ -93,16 +105,26 @@ if(records.length<500){
     }
     if(latest){
       const prior=records.at(-1);
+      const partial=incomplete.get(latest.period);
+      if(partial&&!sameMain(partial,latest))
+        throw new Error(`CTBC and partial API disagree on ${latest.period}; keeping existing data`);
       if(Number(latest.period)>Number(prior.period)){
         if(latest.date<prior.date||!isNextPeriod(prior.period,latest.period))
           throw new Error(`CTBC reports ${latest.period} after ${prior.period}, but cannot verify all missing draws; keeping existing data`);
         records=merge(records,[latest]);
         console.log(`CTBC verified latest draw: ${latest.period}`);
+      }else if(latest.period===prior.period&&!hasSpecial(prior)&&sameMain(prior,latest)){
+        records=merge(records,[latest]);
+        console.log(`CTBC completed special number for ${latest.period}`);
       }else if(apiError){
         console.log(`CTBC has no newer draw (latest=${latest.period}); retaining stored ${prior.period}`);
       }
     }
   }
+  const completePeriods=new Set(records.filter(hasSpecial).map(r=>r.period));
+  const unresolved=[...incomplete.keys()].filter(period=>!completePeriods.has(period));
+  if(unresolved.length)
+    throw new Error(`Special number not verified for ${unresolved.join(', ')}; keeping existing data`);
 }
 records=records.slice(-500);
 if(!records.length)throw new Error('No valid records');
